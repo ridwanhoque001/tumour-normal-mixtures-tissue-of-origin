@@ -1,0 +1,224 @@
+"""Run 14 (from run 9; model code unchanged; cohort loading and per-sample outputs only).
+Run 7: second external cohort (POG570, BC Cancer) for the key models; shares data code with runs 4 to 6.
+
+One replicate for a given seed. Same patient splits as runs 2 and 3.
+
+Blocks
+  A  training interventions (PyTorch MLPs): plain, 5-member deep ensemble, PGD at three budgets,
+     Gaussian noise, mixup, robust (gene dropout + PGD), in-silico admixture with TCGA normals,
+     with all GTEx tissues, and with GTEx tissues of common metastatic sites (plus its ensemble)
+  B  knowledge-guided fusion (gene, Reactome pathway and STRING graph branches) with
+     permuted-pathway and permuted-graph controls
+  C  literature baselines: logistic regression, nearest rank centroid (single-sample, TSP-like),
+     SCOPE-style normal classes in the label space, and background-tissue subtraction (NNLS)
+  D  selective prediction: confidence and shift scores, error-detection AUROC and risk-coverage
+  E  conformal under shift: standard LAC, weighted LAC with a cross-fitted domain classifier
+     (Tibshirani et al. 2019), and few-shot recalibration with k labelled MET500 patients
+  F  open set and gate checks: TARGET paediatric tumours, Toil-processed TCGA normals, GTEx
+     donors not used for augmentation
+
+usage: python run19_seed.py DATA_DIR SAMPLE_INFO SEED OUT.json [quick]
+"""
+import sys, os, json, time, glob, warnings
+import numpy as np, pandas as pd
+from scipy.optimize import nnls
+from sklearn.model_selection import train_test_split
+from sklearn.linear_model import LogisticRegression
+from sklearn.decomposition import PCA
+from sklearn.metrics import roc_auc_score
+from sklearn.exceptions import ConvergenceWarning
+import torch
+from cp_lib import sets_for, ece, qhat
+import torch_lib as TL
+
+warnings.filterwarnings("ignore", category=ConvergenceWarning)
+DD, INFO, SEED, OUT = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+QUICK = len(sys.argv) > 5
+EPOCHS = 4 if QUICK else 60
+T0 = time.time(); ALPHA = 0.10; NG = 2000
+rng = np.random.default_rng(SEED)
+
+
+def log(*a):
+    print(f"[seed {SEED} {time.time() - T0:5.0f}s]", *a, flush=True)
+
+
+# ================================================================== data (as run 3)
+eb = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob(os.path.join(DD, "ebpp_superset_part*.parquet")))])
+eb = eb.set_index("gene_symbol").drop(columns=["entrez_id"])
+samples = np.array(eb.columns)
+info = pd.read_csv(INFO).set_index("sample_barcode").loc[samples].reset_index()
+code = info["sample_type_code"].to_numpy(); patient = info["patient_barcode"].to_numpy()
+ctype = info["cancer_type"].fillna("UNKNOWN").to_numpy()
+met = pd.read_parquet(os.path.join(DD, "met500_superset.parquet")).set_index("gene_symbol")
+mclin = pd.read_csv(os.path.join(DD, "met500_clinical.tsv"), sep="\t").set_index("Sample_id").loc[met.columns]
+toil = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob(os.path.join(DD, "toil_superset_part*.parquet")))]).set_index("gene_symbol")
+toil = toil[~toil.index.duplicated()]
+tph = pd.read_csv(os.path.join(DD, "toil_phenotype.tsv"), sep="\t", encoding="latin-1").set_index("sample")
+COH = os.environ["COHORT"]                      # run 14 cohorts (LIVER_LOCKED_PLAN.md)
+LD = "data_locked14"
+pog = pd.read_parquet(os.path.join(LD, f"{COH}_expr.parquet"))
+lmeta = pd.read_csv(os.path.join(LD, f"{COH}_meta.csv"), dtype=str).set_index("sample")
+lmeta["met"] = lmeta["kind"].eq("met")
+LABELMAP = {"COLO": ["COAD", "READ"], "PRAD": ["PRAD"]}
+LABEL = LABELMAP[lmeta["label"].iloc[0]]
+keep_cols = [c for c in lmeta.index if c in pog.columns]
+lmeta = lmeta.loc[keep_cols]; pog = pog[keep_cols]
+universe = np.array(sorted(eb.index.intersection(met.index).intersection(toil.index).intersection(pog.index)))
+log(f"universe {len(universe)} genes")
+
+Xall = eb.loc[universe].to_numpy(np.float32).T
+classes = np.array(sorted(set(ctype[np.isin(code, [1, 3]) & (ctype != "UNKNOWN")])))
+cidx = {c: i for i, c in enumerate(classes)}; K = len(classes)
+y = np.array([cidx.get(c, -1) for c in ctype])
+
+GROUPS = {"BRCA": ["BRCA"], "PRAD": ["PRAD"], "SARC": ["SARC"], "CHOL": ["CHOL"], "HNSC": ["HNSC"],
+          "LUNG": ["LUAD", "LUSC"], "BLCA": ["BLCA"], "SKCM": ["SKCM"], "PAAD": ["PAAD"], "OV": ["OV"],
+          "ESCA": ["ESCA"], "COLO": ["COAD", "READ"], "ACC": ["ACC"], "STAD": ["STAD"],
+          "KDNY": ["KIRC", "KIRP", "KICH"], "HCC": ["LIHC"], "GBM": ["GBM", "LGG"], "THYM": ["THYM"],
+          "THCA": ["THCA"], "TGCT": ["TGCT"]}
+mclin["prep"] = np.where(mclin.index.str.contains("-poly-"), "polyA", "capture")
+mk = mclin[mclin["cohort"].isin(GROUPS)].sort_values("prep", ascending=False)
+mk = mk[~mk["sample_source"].duplicated()]                      # one biopsy per patient (poly-A first)
+met_ids = mk.index.to_numpy(); nmet = len(met_ids)
+met_mask = np.zeros((nmet, K), bool)
+for i, coh in enumerate(mk["cohort"]):
+    for c in GROUPS[coh]:
+        met_mask[i, cidx[c]] = True
+met_coh = mk["cohort"].to_numpy(); met_site = mk["biopsy_tissue"].fillna("NA").to_numpy()
+met_tc = pd.to_numeric(mk["tc"], errors="coerce").to_numpy()
+log(f"MET500: {nmet} patients")
+
+# ================================================================== splits (identical to runs 2 and 3)
+primary = np.isin(code, [1, 3]) & (y >= 0)
+pp = {}
+for p_, c_ in zip(patient[primary], ctype[primary]):
+    pp.setdefault(p_, c_)
+pats, pct = np.array(list(pp)), np.array(list(pp.values()))
+tr_p, rest_p, _, rest_c = train_test_split(pats, pct, test_size=0.4, stratify=pct, random_state=SEED)
+cal_p, te_p = train_test_split(rest_p, test_size=0.5, stratify=rest_c, random_state=SEED)
+split = np.full(len(y), "none", dtype=object)
+split[primary & np.isin(patient, tr_p)] = "train"
+split[primary & np.isin(patient, cal_p)] = "cal"
+split[primary & np.isin(patient, te_p)] = "test"
+seen = np.isin(patient, np.concatenate([tr_p, cal_p]))
+split[np.isin(code, [6, 7]) & (y >= 0) & ~seen] = "met_unseen"
+normal = code == 11
+npats = np.unique(patient[normal])
+dev_p = rng.choice(npats, size=len(npats) // 2, replace=False)
+split[normal & np.isin(patient, dev_p)] = "normal_dev"
+split[normal & ~np.isin(patient, dev_p)] = "normal_test"
+M = {g: split == g for g in ("train", "cal", "test", "met_unseen", "normal_dev", "normal_test")}
+# early-stopping validation: 10% of training patients (never used for calibration or testing)
+tr_pats_sorted = np.unique(patient[M["train"]])
+va_p = np.random.default_rng(1000 + SEED).choice(tr_pats_sorted, size=len(tr_pats_sorted) // 10, replace=False)
+fit = M["train"] & ~np.isin(patient, va_p); val = M["train"] & np.isin(patient, va_p)
+
+gsel = np.sort(np.argsort(-Xall[M["train"]].var(0))[:NG]); genes = universe[gsel]
+X = Xall[:, gsel]
+F = TL.rank_rows(X)
+Fmet = TL.rank_rows(met.loc[genes, met_ids].to_numpy(np.float32).T)
+
+# Toil: TCGA test tumours, TCGA normals of normal-test patients, GTEx, TARGET
+tcols = np.array(toil.columns); T = toil.loc[genes].to_numpy(np.float32).T
+st = tph.reindex(tcols)["_study"].to_numpy(); tsite = tph.reindex(tcols)["_primary_site"].fillna("NA").to_numpy()
+tdet = tph.reindex(tcols)["detailed_category"].fillna("NA").to_numpy()
+tpat = np.array([c[:12] for c in tcols]); tcode = np.array([c[13:15] if c.startswith("TCGA") else "" for c in tcols])
+pat2y = dict(zip(patient[M["test"]], y[M["test"]]))
+toil_te = np.array([(s == "TCGA") and (p_ in pat2y) and (c_ in ("01", "03")) for s, p_, c_ in zip(st, tpat, tcode)])
+toil_te_y = np.array([pat2y[p_] for p_ in tpat[toil_te]])
+ntest_pats = set(patient[M["normal_test"]])
+toil_norm = np.array([(s == "TCGA") and (p_ in ntest_pats) and (c_ == "11") for s, p_, c_ in zip(st, tpat, tcode)])
+cellline = np.array([str(d).startswith("Cells - ") for d in tdet])   # K-562 (listed as bone marrow), fibroblasts, EBV lymphocytes
+gtex = (st == "GTEX") & ~cellline; gtex_cells = (st == "GTEX") & cellline
+donor = np.array(["-".join(c.split("-")[:2]) if c.startswith("GTEX") else "" for c in tcols])
+gd = np.unique(donor[gtex]); aug_d = set(np.random.default_rng(2000 + SEED).choice(gd, size=len(gd) // 2, replace=False))
+gtex_aug = gtex & np.isin(donor, list(aug_d)); gtex_eval = gtex & ~gtex_aug
+target = st == "TARGET"
+FT = TL.rank_rows(T)
+log(f"Toil: TCGA test {toil_te.sum()}, TCGA normals {toil_norm.sum()}, GTEx aug {gtex_aug.sum()} / eval {gtex_eval.sum()}, TARGET {target.sum()}")
+
+# ------------------------------------------------------------------ GTEx in EB++ units (per-gene quantile map
+# fitted on TRAINING patients that appear in both pipelines), for in-silico admixture
+eb15 = np.array([s[:15] for s in samples]); tix = {c: i for i, c in enumerate(tcols)}
+pairs = [(i, tix[eb15[i]]) for i in np.where(M["train"])[0] if eb15[i] in tix]
+pi_e = np.array([a for a, _ in pairs]); pi_t = np.array([b for _, b in pairs])
+qs = np.linspace(0, 1, 201)
+Qe = np.quantile(X[pi_e], qs, axis=0); Qt = np.quantile(T[pi_t], qs, axis=0)
+
+
+def to_eb(A):
+    out = np.empty_like(A)
+    for j in range(A.shape[1]):
+        out[:, j] = np.interp(A[:, j], Qt[:, j], Qe[:, j])
+    return out
+
+
+SITES = ["Liver", "Spleen", "Blood", "Adipose Tissue", "Muscle", "Lung", "Skin", "Brain"]   # GTEx has no normal bone marrow
+lin = lambda A: np.maximum(np.power(2.0, A) - 1, 0).astype(np.float32)
+G_aug_eb = to_eb(T[gtex_aug])
+pool_generic = lin(G_aug_eb)
+pool_site = lin(G_aug_eb[np.isin(tsite[gtex_aug], SITES)])
+pool_tcga = lin(X[M["normal_dev"]])
+lin_fit = lin(X[fit])
+log(f"admixture pools: {len(pairs)} matched training pairs; site pool {len(pool_site)}, generic {len(pool_generic)}, TCGA normals {len(pool_tcga)}")
+if os.environ.get("DRYRUN"):
+    sys.exit(0)
+
+R = {"seed": SEED, "K": int(K), "classes": classes.tolist(), "met500_patients": int(nmet), "models": {},
+     "sizes": {g: int(m.sum()) for g, m in M.items()},
+     "toil": {"tcga_test": int(toil_te.sum()), "tcga_normals": int(toil_norm.sum()), "gtex_eval": int(gtex_eval.sum()),
+              "target": int(target.sum())}}
+
+mu = F[fit].mean(0).astype(np.float32); sd = (F[fit].std(0) + 1e-6).astype(np.float32)
+Ffit, yfit, Fval, yval = F[fit], y[fit], F[val], y[val]
+
+# ================================================================== run 19: baselines on the locked cohorts
+lmet = lmeta["met"].to_numpy(); lsite = lmeta["site"].astype(str).to_numpy(); lpat = lmeta["patient"].to_numpy()
+Fpog = TL.rank_rows(pog.loc[genes].to_numpy(np.float32).T)
+liver = np.array([s_.lower() == "liver" for s_ in lsite]); sel = lmet & liver
+mliv = np.array([s_ == "liver" for s_ in met_site])
+iL = cidx["LIHC"]
+SETS = {"test": F[M["test"]], "met500": Fmet, "coh": Fpog}
+PROB = {}
+def tr(mode="plain", s=0, K_=K, Ff=None, yf=None, **kw):
+    Ff = Ffit if Ff is None else Ff; yf = yfit if yf is None else yf
+    return TL.train(TL.MLP(NG, K_, mu, sd), Ff, yf, Fval, yval, K_, seed=1000 * SEED + s, mode=mode, mu=mu, epochs=EPOCHS, log=log, **kw)
+def ens(ms, K_=K):
+    return {k: np.mean([TL.softmax(TL.logits(m, v))[:, :K] / TL.softmax(TL.logits(m, v))[:, :K].sum(1, keepdims=True) for m in ms], 0) for k, v in SETS.items()}
+site_ = dict(lin=lin_fit, pool=pool_site, p=0.5, lo=0.3, hi=1.0, mixup=True)
+gen_ = dict(lin=lin_fit, pool=pool_generic, p=0.5, lo=0.3, hi=1.0, mixup=False)
+PROB["ens_mlp"] = ens([tr(s=j) for j in range(5)])
+PROB["admix_generic"] = ens([tr("admix", admix=gen_)])
+PROB["proposed"] = ens([tr("admix", s=j, admix=site_) for j in range(5)])
+# B1: normal tissues as extra classes
+gt = tsite[gtex_aug]; tis = sorted(set(gt)); tix_ = {t: K + i for i, t in enumerate(tis)}
+Fn = TL.rank_rows(G_aug_eb); yn = np.array([tix_[t] for t in gt])
+rr = np.random.default_rng(3000 + SEED); keep = rr.random(len(yn)) < 0.9            # 10% of normals left out (unused)
+Ff2 = np.vstack([Ffit, Fn[keep]]); yf2 = np.r_[yfit, yn[keep]]; K2 = K + len(tis)
+PROB["normcls"] = ens([tr(s=j, K_=K2, Ff=Ff2, yf=yf2) for j in range(5)], K2)
+log("MLPs trained")
+# B2/B3: nearest centroid on ranks, plain and liver-contamination-aware
+Lfit = lin(X[fit]); cent = np.stack([Lfit[yfit == k].mean(0) for k in range(K)])
+liv_c = lin(G_aug_eb[gt == "Liver"]).mean(0)
+def zr(A):
+    A = A - A.mean(1, keepdims=True); return A / (np.linalg.norm(A, axis=1, keepdims=True) + 1e-9)
+AG = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+CR = {a: zr(TL.rank_rows((1 - a) * cent + a * liv_c)) for a in AG}
+def ncc_scores(Fx, contam):
+    Z_ = zr(Fx); return np.max(np.stack([Z_ @ CR[a].T for a in (AG if contam else [0.0])]), 0)
+for nm, cflag in (("ncc", False), ("ncc_contam", True)):
+    PROB[nm] = {k: ncc_scores(v, cflag) for k, v in SETS.items()}
+lmask = np.zeros((len(lmeta), K), bool)
+for c in LABEL: lmask[:, cidx[c]] = True
+R["cohort"] = {"name": COH, "n_liver_met": int(sel.sum()), "patients": lpat[sel].tolist()}
+R["models"] = {}
+for nm, P in PROB.items():
+    pc = P["coh"].argmax(1); pm = P["met500"].argmax(1)
+    R["models"][nm] = {"acc_test": float((P["test"].argmax(1) == y[M["test"]]).mean()),
+        "coh_lihc": (pc[sel] == iL).astype(int).tolist(), "coh_correct": lmask[np.arange(len(pc)), pc][sel].astype(int).tolist(),
+        "met500_liver_acc": float(met_mask[np.arange(len(pm)), pm][mliv].mean()), "met500_liver_lihc": float((pm[mliv] == iL).mean()),
+        "met500_acc": float(met_mask[np.arange(len(pm)), pm].mean())}
+    o = R["models"][nm]; log(f"{nm:14s} TCGA {o['acc_test']:.3f} | {COH} LIHC {np.mean(o['coh_lihc']):.3f} acc {np.mean(o['coh_correct']):.3f} | MET500 liver acc {o['met500_liver_acc']:.3f} LIHC {o['met500_liver_lihc']:.3f}")
+json.dump(R, open(OUT, "w"), default=float)
+log("saved", OUT)
