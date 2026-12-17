@@ -1,0 +1,66 @@
+{
+ "genes_total": 791,
+ "tcga_toil_primaries": {
+  "n": 9211,
+  "genes_present": 708,
+  "accuracy": 0.9697101291933558,
+  "liver_n": 0,
+  "liver_accuracy": null,
+  "false_LIHC_liver": null,
+  "top_prob_median": 0.9999016523361206
+ },
+ "met500_all": {
+  "n": 437,
+  "genes_present": 695,
+  "accuracy": 0.6475972540045767,
+  "liver_n": 123,
+  "liver_accuracy": 0.3902439024390244,
+  "false_LIHC_liver": 0.44715447154471544,
+  "top_prob_median": 0.9939032196998596
+ },
+ "met500_liver_nonHCC": {
+  "n": 121,
+  "genes_present": 695,
+  "accuracy": 0.38016528925619836,
+  "liver_n": 121,
+  "liver_accuracy": 0.38016528925619836,
+  "false_LIHC_liver": 0.4380165289256198,
+  "top_prob_median": 0.9831944108009338
+ },
+ "crc50760_liver_fpkm": {
+  "n": 18,
+  "genes_present": 749,
+  "accuracy": 0.16666666666666666,
+  "liver_n": 18,
+  "liver_accuracy": 0.16666666666666666,
+  "false_LIHC_liver": 0.8333333333333334,
+  "top_prob_median": 0.9799193143844604
+ },
+ "prad126078_liver_fpkm": {
+  "n": 30,
+  "genes_present": 763,
+  "accuracy": 0.26666666666666666,
+  "liver_n": 30,
+  "liver_accuracy": 0.26666666666666666,
+  "false_LIHC_liver": 0.6666666666666666,
+  "top_prob_median": 0.9942080974578857
+ },
+ "crc18549_liver_array": {
+  "n": 25,
+  "genes_present": 714,
+  "accuracy": 0.72,
+  "liver_n": 25,
+  "liver_accuracy": 0.72,
+  "false_LIHC_liver": 0.08,
+  "top_prob_median": 0.9585995674133301
+ },
+ "crc159216_liver_array": {
+  "n": 283,
+  "genes_present": 714,
+  "accuracy": 0.17314487632508835,
+  "liver_n": 283,
+  "liver_accuracy": 0.17314487632508835,
+  "false_LIHC_liver": 0.2226148409893993,
+  "top_prob_median": 0.7146694660186768
+ }
+}
